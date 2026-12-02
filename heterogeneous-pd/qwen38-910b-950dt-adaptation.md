@@ -8,18 +8,18 @@
 
 | 落点 | 已实现的改动 | 对应的故障或约束 |
 |---|---|---|
-| 启动配置 | P 加载 INT W4A8，使用 TP4/PP2/DP1。D 加载 MXFP W4A8，使用 TP2/PP1/DP2。统一服务名和 tokenizer，按主机配置 Mooncake 地址和网卡。两侧显式设置 QSA KV、SSM 为 BF16，Mamba 为 `align`。对外上下文取共同上限 141312。[启动器](../../examples/disaggregated_prefill_v1/qwen38_heterogeneous_pd.py) · [两机启动命令](../../examples/disaggregated_prefill_v1/README.md#qwen38-flash-next-on-910b-prefill-and-950dt-decode) | 直接拼两侧同构命令会带入错误的对端拓扑，本地标签的 D 命令还可能采用 FP32 SSM |
-| D 前缀复用与补拉 | D 在首次计算块哈希前校验 P 的提交长度，将权重切换位置编码到跨过边界的第一个块。父哈希把这个区分传到后续块，同源的完整前缀页继续共享。各组命中不一致且最深命中已到交接点时，先取得共同恢复点，再决定补拉或 ACK。[前缀哈希](https://github.com/thujenkinbot/vllm/blob/756f20adaf7c261eecaf500ce5e7f52563fd0ce1/vllm/v1/core/kv_cache_utils.py) · [调度器](https://github.com/thujenkinbot/vllm/blob/756f20adaf7c261eecaf500ce5e7f52563fd0ce1/vllm/v1/core/sched/scheduler.py) · [Mooncake 入参](../../vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/connector.py) | 跨轮复用可能把 D 生成的 MXFP 历史当作 P 的 INT 历史。按最深组过早 ACK 还会让 D 本地算掉本应由 P 提供的缺口 |
-| Mooncake V2 按组寻址 | 源表使用 P 发布的组号，目的表使用 D 的组号。按两端组号和页规格复用地址映射，按每个注意力组实际缺页的逻辑位置读到 P 的提交边界。[接收端实现](../../vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/pull_worker.py) | 已用错序的源组表和不同深度的组命中复现寻址问题。这项修改复用现有按层选 PP、按 head 选源和 GDN 分片拼接 |
-| D 抢占回 P | 重计算调度器返回本次已确认输出的 token IDs 和剩余预算。示例代理保留原始输入，P、D 都在渲染后追加已确认后缀。支持单生成请求的 chat/completions 流式、非流式和连续重试。推测后被拒绝的 token 不计入续跑历史。[重计算调度器](../../vllm_ascend/core/recompute_scheduler.py) · [输入渲染](https://github.com/thujenkinbot/vllm/blob/756f20adaf7c261eecaf500ce5e7f52563fd0ce1/vllm/renderers/online_renderer.py) · [代理](../../examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py) | 上游示例按 chunk 计数并把文本拼入首条消息。多轮对话、分词边界或一个 chunk 包含多个 token 时，会改变续跑位置和剩余预算 |
+| 启动配置 | P 加载 INT W4A8，使用 TP4/PP2/DP1。D 加载 MXFP W4A8，使用 TP2/PP1/DP2。统一服务名和 tokenizer，按主机配置 Mooncake 地址和网卡。两侧显式设置 QSA KV、SSM 为 BF16，Mamba 为 `align`。对外上下文取共同上限 141312。[启动器](../examples/disaggregated_prefill_v1/qwen38_heterogeneous_pd.py) · [两机启动命令](../examples/disaggregated_prefill_v1/README.md#qwen38-flash-next-on-910b-prefill-and-950dt-decode) | 直接拼两侧同构命令会带入错误的对端拓扑，本地标签的 D 命令还可能采用 FP32 SSM |
+| D 前缀复用与补拉 | D 在首次计算块哈希前校验 P 的提交长度，将权重切换位置编码到跨过边界的第一个块。父哈希把这个区分传到后续块，同源的完整前缀页继续共享。各组命中不一致且最深命中已到交接点时，先取得共同恢复点，再决定补拉或 ACK。[前缀哈希](https://github.com/thujenkinbot/vllm/blob/756f20adaf7c261eecaf500ce5e7f52563fd0ce1/vllm/v1/core/kv_cache_utils.py) · [调度器](https://github.com/thujenkinbot/vllm/blob/756f20adaf7c261eecaf500ce5e7f52563fd0ce1/vllm/v1/core/sched/scheduler.py) · [Mooncake 入参](../vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/connector.py) | 跨轮复用可能把 D 生成的 MXFP 历史当作 P 的 INT 历史。按最深组过早 ACK 还会让 D 本地算掉本应由 P 提供的缺口 |
+| Mooncake V2 按组寻址 | 源表使用 P 发布的组号，目的表使用 D 的组号。按两端组号和页规格复用地址映射，按每个注意力组实际缺页的逻辑位置读到 P 的提交边界。[接收端实现](../vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/pull_worker.py) | 已用错序的源组表和不同深度的组命中复现寻址问题。这项修改复用现有按层选 PP、按 head 选源和 GDN 分片拼接 |
+| D 抢占回 P | 重计算调度器返回本次已确认输出的 token IDs 和剩余预算。示例代理保留原始输入，P、D 都在渲染后追加已确认后缀。支持单生成请求的 chat/completions 流式、非流式和连续重试。推测后被拒绝的 token 不计入续跑历史。[重计算调度器](../vllm_ascend/core/recompute_scheduler.py) · [输入渲染](https://github.com/thujenkinbot/vllm/blob/756f20adaf7c261eecaf500ce5e7f52563fd0ce1/vllm/renderers/online_renderer.py) · [代理](../examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py) | 上游示例按 chunk 计数并把文本拼入首条消息。多轮对话、分词边界或一个 chunk 包含多个 token 时，会改变续跑位置和剩余预算 |
 
 ### 本地验证结果
 
 共 **626 项通过，2 项跳过**。Ascend 的 Mooncake V2、调度、Qwen 缓存和 MTP 相关回归为 546 项通过，代理为 37 项通过，vLLM 前缀与分配为 21 项通过，OpenAI 渲染和响应为 22 项通过。跳过的一项需要真实 Ascend NPU 写入 QSA 缓存，另一项依赖当前 vLLM 标签没有的 `vllm.v1.core.kv_cache_planning` 模块。
 
-- 用真实 vLLM 块哈希和缓存管理器覆盖远端接收前后发布、相同切换点复用、跨轮延长输入和 D 本地请求隔离。注入 `N=1793`、最深命中 1792、共同命中 896 后，修正版补拉 896，完整命中仍走直接 ACK。[缓存发布测试](https://github.com/thujenkinbot/vllm/blob/756f20adaf7c261eecaf500ce5e7f52563fd0ce1/tests/v1/core/test_prefix_caching.py) · [交接与调度测试](../../tests/ut/kv_offload/mooncake_v2/test_pull_scheduler.py)
-- 在 CPU 内存中执行接收端生成的 GDN 拷贝计划，分别重建两个 D TP rank 的 conv 和 SSM。每个目的 rank 的单层共 38 段、847872 字节，与按 Q/K/V 和 V head 独立拼出的张量逐字节一致。另覆盖 P/D 组序不同和部分页命中。[接收端回归](../../tests/ut/kv_offload/mooncake_v2/test_pull_worker.py)
-- 用本版本的 serve 参数解析器核对两侧启动配置。用本地 HTTP 服务覆盖 SSE 分片、一次返回多个 token、连续抢占的后缀与预算，以及 P 未发布交接时的失败响应。[启动参数测试](../../tests/ut/kv_offload/mooncake_v2/test_connector.py) · [代理测试](../../tests/ut/proxy/test_load_balance_proxy_server.py)
+- 用真实 vLLM 块哈希和缓存管理器覆盖远端接收前后发布、相同切换点复用、跨轮延长输入和 D 本地请求隔离。注入 `N=1793`、最深命中 1792、共同命中 896 后，修正版补拉 896，完整命中仍走直接 ACK。[缓存发布测试](https://github.com/thujenkinbot/vllm/blob/756f20adaf7c261eecaf500ce5e7f52563fd0ce1/tests/v1/core/test_prefix_caching.py) · [交接与调度测试](../tests/ut/kv_offload/mooncake_v2/test_pull_scheduler.py)
+- 在 CPU 内存中执行接收端生成的 GDN 拷贝计划，分别重建两个 D TP rank 的 conv 和 SSM。每个目的 rank 的单层共 38 段、847872 字节，与按 Q/K/V 和 V head 独立拼出的张量逐字节一致。另覆盖 P/D 组序不同和部分页命中。[接收端回归](../tests/ut/kv_offload/mooncake_v2/test_pull_worker.py)
+- 用本版本的 serve 参数解析器核对两侧启动配置。用本地 HTTP 服务覆盖 SSE 分片、一次返回多个 token、连续抢占的后缀与预算，以及 P 未发布交接时的失败响应。[启动参数测试](../tests/ut/kv_offload/mooncake_v2/test_connector.py) · [代理测试](../tests/ut/proxy/test_load_balance_proxy_server.py)
 
 真机验收仍按 §6 执行，重点是 950DT 从两个 910B PP 阶段读设备内存，target/draft 各状态的实际布局和就绪时序，开启 MTP 时 D 图的实际回放，以及混合权重精度与吞吐。
 
