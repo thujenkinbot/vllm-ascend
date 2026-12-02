@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import ctypes
 import queue
 import threading
 from concurrent.futures import Future
@@ -392,10 +393,10 @@ def test_compute_full_attention_blocks_skips_remote_prefix_and_balances_replica(
         local_block_size=16,
         remote_block_size=16,
         local_group_block_ids=[10, 11],
-        local_full_group_block_ids=[10, 11],
+        local_full_group_block_ids=[9, 10, 11],
         remote_group_block_ids=[20, 21, 22],
-        local_num_prompt_tokens=32,
-        remote_num_prompt_tokens=32,
+        local_num_prompt_tokens=48,
+        remote_num_prompt_tokens=48,
         num_computed_tokens=16,
         local_block_size_scale=1,
         remote_block_size_scale=1,
@@ -2107,3 +2108,69 @@ def test_replicated_short_conv_copies_complete_state_between_different_ranks(
         assert src == [1128]
         assert dst == [5320]
         assert lengths == [96]
+
+
+def test_mixed_pp_groups_pair_missing_pages_at_their_own_token_offsets():
+    thread = make_thread(
+        layer_names=["target", "draft"],
+        group_indices=[0, 1],
+        spec_indices=[0, 0],
+        layer_block_sizes=[32, 32],
+        block_size_scales=[[2], [2]],
+        block_shapes=[[(1, 16, 4)]] * 2,
+    )
+    remote = replace(
+        make_pp_metadata(layer_names=["target", "draft"], tp_base_addrs={0: [[5000], [6000]]}), group_indices=[1, 0]
+    )
+    req = replace(
+        make_req_meta(local=([11], [12, 13]), remote=([20, 21, 22], [30, 31, 32])),
+        local_full_block_ids=([10, 11], [12, 13]),
+        remote_num_prompt_tokens=33,
+        num_computed_tokens=32,
+    )
+    buckets, _ = thread._build_transfer_block_buckets(
+        remote, [(0, 0), (1, 1)], {(0, 0): [[0]], (1, 1): [[0]]}, 1, 1, {"r": req}, {}
+    )
+    assert buckets[(0, 0)][0] == {(0, 0): [("r", [22], [32])], (1, 1): [("r", [24, 25, 26], [20, 21, 22])]}
+
+
+@pytest.mark.parametrize("decode_rank", [0, 1])
+def test_qwen_gdn_tp4_to_tp2_readback(decode_rank):
+    # Independent tensor concatenation is the reference for the address planner.
+    gen = torch.Generator().manual_seed(941)
+    conv = torch.randint(0, 256, (4, 6, 2560, 2), dtype=torch.uint8, generator=gen)
+    ssm = torch.randint(0, 256, (4, 12, 128, 128, 2), dtype=torch.uint8, generator=gen)
+    out_conv = torch.zeros(6, 5120, 2, dtype=torch.uint8)
+    out_ssm = torch.zeros(24, 128, 128, 2, dtype=torch.uint8)
+    spec = SimpleNamespace(dtypes=(torch.bfloat16, torch.bfloat16), mamba_type=MambaAttentionBackendEnum.GDN_ATTN)
+    local_bytes = [out_conv.numel(), out_ssm.numel()]
+    remote_bytes = [conv[0].numel(), ssm[0].numel()]
+    thread = make_thread(
+        tp_size=2,
+        tp_rank=decode_rank,
+        kv_caches_base_addr=[[out_conv.data_ptr(), out_ssm.data_ptr()]],
+        block_shapes=[[(6, 5120), (24, 128, 128)]],
+        block_strides=[local_bytes],
+        block_lens=[local_bytes],
+    )
+    remote = make_pp_metadata(
+        block_shapes=[[(6, 2560), (12, 128, 128)]],
+        block_lens=[remote_bytes],
+        block_strides=[remote_bytes],
+        tp_base_addrs={r: [[conv[r].data_ptr(), ssm[r].data_ptr()]] for r in range(4)},
+    )
+    local, source, sizes = [], [], []
+    ranks = range(2 * decode_rank, 2 * decode_rank + 2)
+    for rank in ranks:
+        thread._append_mamba_transfer_addresses(
+            spec, 0, rank, 4, {(0, 0): [("r", [0], [0])]}, remote, local, source, sizes
+        )
+    assert len(sizes) == 38 and sum(sizes) == 847872
+    for dest, src, size in zip(local, source, sizes):
+        assert any(buf.data_ptr() <= dest <= buf.data_ptr() + buf.numel() - size for buf in (out_conv, out_ssm))
+        assert any(buf.data_ptr() <= src <= buf.data_ptr() + buf.numel() - size for buf in (conv, ssm))
+        ctypes.memmove(dest, src, size)
+    projections = [conv[r].split((512, 512, 1536), dim=1) for r in ranks]
+    expected = torch.cat([torch.cat(pair, dim=1) for pair in zip(*projections)], dim=1)
+    assert torch.equal(out_conv, expected)
+    assert torch.equal(out_ssm, torch.cat([ssm[r] for r in ranks]))

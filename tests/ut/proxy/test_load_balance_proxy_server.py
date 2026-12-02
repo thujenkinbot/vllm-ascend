@@ -58,6 +58,8 @@ def _sse(content: str = "hi", stop_reason: str | None = None) -> bytes:
             {"index": 0, "delta": {"content": content}, "finish_reason": None, "stop_reason": stop_reason},
         ],
     }
+    if stop_reason == "recomputed":
+        obj["kv_transfer_params"] = {"recompute_token_ids": [31, 29, 27], "remaining_tokens": 17}
     return b"data: " + json.dumps(obj).encode() + b"\n\n"
 
 
@@ -161,10 +163,14 @@ def _create_mock_backend_app():
     class ScriptQueue:
         def __init__(self):
             self._items: list[ScriptItem] = []
-            self._default = ScriptItem(kind="json", status=200, body={"kv_transfer_params": {"do_remote_decode": True}})
+            self.requests: list[dict] = []
+            self._default = ScriptItem(
+                kind="json", status=200, body={"kv_transfer_params": {"do_remote_prefill": True}}
+            )
 
         def set(self, items: list):
             self._items = list(items)
+            self.requests = []
 
         def pop(self) -> ScriptItem:
             if self._items:
@@ -201,9 +207,14 @@ def _create_mock_backend_app():
         if item.mid_stream_error and emitted >= item.error_after:
             raise ConnectionError(item.mid_stream_error)
 
+    @app.get("/__requests__")
+    async def requests():
+        return queue.requests
+
     @app.post("/v1/chat/completions")
     @app.post("/v1/completions")
     async def handle(req: Request):
+        queue.requests.append(await req.json())
         item = queue.pop()
         if item.kind == "json":
             if isinstance(item.body, dict):
@@ -274,6 +285,7 @@ def proxy_server():
                 [
                     sys.executable,
                     str(PROXY_SCRIPT),
+                    "--require-remote-prefill",
                     "--host",
                     "127.0.0.1",
                     "--port",
@@ -447,15 +459,29 @@ def test_recompute(proxy_server):
             {
                 "kind": "stream",
                 "status": 200,
-                "chunks": [_sse("gen", stop_reason="recomputed")],
+                "chunks": [
+                    _sse("gen")[:13],
+                    _sse("gen")[13:] + _sse("尾", stop_reason="recomputed") + DONE,
+                ],
             },
             {"kind": "stream", "status": 200, "chunks": [_sse("done"), DONE]},
         ],
     )
-    st, body = _post(proxy_server, _chat_req(stream=True), stream=True)
+    payload = _chat_req(stream=True)
+    payload["messages"].insert(0, {"role": "system", "content": "template"})
+    payload["max_completion_tokens"] = 20
+    _set_script(MOCK_PREFILL_PORT, [])
+    st, body = _post(proxy_server, payload, stream=True)
     assert st == 200
-    assert b"done" in body
+    events = [json.loads(line[6:]) for line in body.splitlines() if line.startswith(b"data: {")]
+    assert [event["choices"][0]["delta"]["content"] for event in events] == ["gen", "尾", "done"]
+    assert body.count(DONE) == 1
     assert b"recomputed" not in body
+    for port in (MOCK_PREFILL_PORT, MOCK_DECODE_PORT):
+        initial, retry = httpx.get(f"http://127.0.0.1:{port}/__requests__").json()
+        assert initial["messages"] == retry["messages"] == payload["messages"]
+        assert retry["kv_transfer_params"]["recompute_token_ids"] == [31, 29, 27]
+        assert retry["max_completion_tokens"] == (1 if port == MOCK_PREFILL_PORT else 17)
 
 
 def test_mid_stream_error(proxy_server):
@@ -550,3 +576,63 @@ def test_usage_cached_tokens(proxy_server):
     assert st == 200
     # The proxy should have added cached_tokens to the usage chunk
     assert b"cached_tokens" in body
+
+
+def test_nonstream_multiple_recomputes_preserve_prompt_and_budget(proxy_server):
+    def response(text, ids, prior, remaining=None):
+        choice = {
+            "index": 0,
+            "text": text,
+            "token_ids": ids,
+            "prompt_token_ids": [1, 2] + prior,
+            "stop_reason": "recomputed" if remaining else None,
+            "finish_reason": "stop",
+        }
+        body = {
+            "choices": [choice],
+            "usage": {
+                "prompt_tokens": 2 + len(prior),
+                "completion_tokens": len(ids),
+                "total_tokens": 2 + len(prior) + len(ids),
+            },
+        }
+        if remaining:
+            body["kv_transfer_params"] = {"recompute_token_ids": ids, "remaining_tokens": remaining}
+        return {"kind": "json", "body": body}
+
+    _set_script(MOCK_PREFILL_PORT, [])
+    _set_script(
+        MOCK_DECODE_PORT,
+        [
+            response("one", [61, 62, 63], [], 4),
+            response("two", [77], [61, 62, 63], 3),
+            response("three", [91, 92], [61, 62, 63, 77]),
+        ],
+    )
+    payload = {"model": MODEL, "prompt": [1, 2], "max_tokens": 7, "min_tokens": 5, "return_token_ids": True}
+    result = httpx.post(proxy_server + "/v1/completions", json=payload).json()
+    (choice,) = result["choices"]
+    assert choice["text"] == "onetwothree"
+    assert choice["token_ids"] == [61, 62, 63, 77, 91, 92]
+    assert choice["prompt_token_ids"] == [1, 2]
+    assert result["usage"]["prompt_tokens"] == 2 and result["usage"]["completion_tokens"] == 6
+    assert result["usage"]["total_tokens"] == 8
+    for port in (MOCK_PREFILL_PORT, MOCK_DECODE_PORT):
+        attempts = httpx.get(f"http://127.0.0.1:{port}/__requests__").json()
+        assert [a["prompt"] for a in attempts] == [[1, 2]] * 3
+        assert [a["kv_transfer_params"].get("recompute_token_ids") for a in attempts] == [
+            None,
+            [61, 62, 63],
+            [61, 62, 63, 77],
+        ]
+        if port == MOCK_DECODE_PORT:
+            assert [a["max_tokens"] for a in attempts] == [7, 4, 3]
+            assert [a["min_tokens"] for a in attempts] == [5, 2, 1]
+
+
+def test_missing_producer_handoff_fails_before_decode(proxy_server):
+    _set_script(MOCK_PREFILL_PORT, [{"kind": "json", "body": {"choices": []}}])
+    _set_script(MOCK_DECODE_PORT, [])
+    status, body = _post(proxy_server, _chat_req())
+    assert status == 502 and b"handoff" in body
+    assert httpx.get(f"http://127.0.0.1:{MOCK_DECODE_PORT}/__requests__").json() == []

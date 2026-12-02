@@ -70,6 +70,9 @@ def test_preempt_offloads_before_upstream_releases_blocks():
     request = SimpleNamespace(
         request_id="req-1",
         client_index=0,
+        output_token_ids=[41, 42, 43],
+        num_output_tokens=3,
+        max_tokens=9,
         num_computed_tokens=17,
     )
 
@@ -106,6 +109,9 @@ def test_preempt_without_offload_hook_sends_request_back_to_p(connector):
     request = SimpleNamespace(
         request_id="req-1",
         client_index=2,
+        output_token_ids=[41, 42, 43],
+        num_output_tokens=3,
+        max_tokens=9,
         num_computed_tokens=17,
     )
     scheduler.finish_requests = MagicMock(return_value=[request])
@@ -127,7 +133,7 @@ def test_preempt_without_offload_hook_sends_request_back_to_p(connector):
         "req-1",
         RequestStatus.FINISHED_ABORTED,
     )
-    assert scheduler._recomputed_reqs == [RecomputeReqInfo("req-1", 2)]
+    assert scheduler._recomputed_reqs == [RecomputeReqInfo("req-1", 2, [41, 42, 43], 6)]
 
 
 def test_preempt_offload_failure_sends_request_back_to_p():
@@ -137,6 +143,9 @@ def test_preempt_offload_failure_sends_request_back_to_p():
     request = SimpleNamespace(
         request_id="req-1",
         client_index=0,
+        output_token_ids=[41, 42, 43],
+        num_output_tokens=3,
+        max_tokens=9,
         num_computed_tokens=17,
     )
     scheduler.finish_requests = MagicMock(return_value=[request])
@@ -164,6 +173,9 @@ def test_preempt_offload_failure_aborts_under_oproj_tp(_oproj_tp_config):
     request = SimpleNamespace(
         request_id="req-1",
         client_index=0,
+        output_token_ids=[41, 42, 43],
+        num_output_tokens=3,
+        max_tokens=9,
         num_computed_tokens=17,
     )
     scheduler.finish_requests = MagicMock(return_value=[request])
@@ -213,6 +225,9 @@ def test_preempt_without_computed_kv_still_uses_recompute_fallback():
         request_id="req-1",
         client_index=0,
         num_computed_tokens=0,
+        output_token_ids=[],
+        num_output_tokens=0,
+        max_tokens=9,
     )
 
     scheduler.finish_requests = MagicMock(return_value=[request])
@@ -240,6 +255,9 @@ def test_preempt_offload_exception_uses_recompute_fallback():
     request = SimpleNamespace(
         request_id="req-1",
         client_index=0,
+        output_token_ids=[41, 42, 43],
+        num_output_tokens=3,
+        max_tokens=9,
         num_computed_tokens=17,
     )
     scheduler.finish_requests = MagicMock(return_value=[request])
@@ -258,7 +276,7 @@ def test_preempt_offload_exception_uses_recompute_fallback():
 
 def test_recomputed_output_precedes_regular_output():
     scheduler = RecomputeScheduler.__new__(RecomputeScheduler)
-    scheduler_output = SimpleNamespace(recomputed_reqs=[RecomputeReqInfo("recomputed-request", 0)])
+    scheduler_output = SimpleNamespace(recomputed_reqs=[RecomputeReqInfo("recomputed-request", 0, [41, 42, 43], 6)])
     regular_output = EngineCoreOutput(
         request_id="regular-request",
         new_token_ids=[1],
@@ -280,6 +298,7 @@ def test_recomputed_output_precedes_regular_output():
         "regular-request",
     ]
     assert outputs[0].outputs[0].stop_reason == "recomputed"
+    assert outputs[0].outputs[0].kv_transfer_params == {"recompute_token_ids": [41, 42, 43], "remaining_tokens": 6}
 
 
 def test_recompute_scheduler_variants_keep_offload_preemption():

@@ -11,8 +11,13 @@ import pytest
 import torch
 import zmq
 from vllm.sampling_params import SamplingParams
+from vllm.utils.hashing import sha256
+from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.v1.engine import EngineCoreRequest
+from vllm.v1.engine.core import EngineCore
 from vllm.v1.request import Request, RequestStatus
 
+from vllm_ascend.core.recompute_scheduler import AsyncRecomputeScheduler
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import pull_scheduler
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import (
     MooncakeBaseConnectorScheduler,
@@ -898,3 +903,114 @@ def test_scheduler_shutdown_stops_threads_and_clears_request_state() -> None:
     assert not scheduler._reqs_need_send
     assert not scheduler._reqs_in_batch
     assert not scheduler._reqs_recv_info
+
+
+@pytest.mark.parametrize("n", [1, 2, 3, 4, 5, 8, 9, 129, 1793])
+def test_mixed_weights_hash_imported_prefix_and_transition_before_admission(prefix_connector, n):
+    init_none_hash(sha256)
+    scheduler = MagicMock()
+    scheduler.get_kv_connector.return_value = prefix_connector
+    core = SimpleNamespace(
+        mm_receiver_cache=None, scheduler=scheduler, request_block_hasher=get_request_block_hasher(4, sha256)
+    )
+    config = MagicMock()
+    config.is_kv_consumer = True
+    config.get_from_extra_config.return_value = True
+    prefix_connector.kv_transfer_config = config
+
+    def request(length, remote=True):
+        params = (
+            {
+                "do_remote_prefill": True,
+                "remote_num_prompt_tokens": max(length - 1, 1),
+                "remote_block_ids": ([1],),
+                "remote_engine_id": "p",
+                "remote_request_id": "r",
+                "remote_host": "localhost",
+                "remote_port": 1,
+            }
+            if remote
+            else {}
+        )
+        wire = EngineCoreRequest(
+            "req",
+            list(range(length)),
+            None,
+            SamplingParams(max_tokens=10, extra_args={"kv_transfer_params": params}),
+            None,
+            0.0,
+            None,
+            "tenant",
+            None,
+        )
+        return EngineCore.preprocess_add_request(core, wire)[0]
+
+    first = request(n)
+    repeated = request(n)
+    longer = request(n + 8)
+    local = request(n + 8, remote=False)
+    assert first.cache_decode_start == n - 1
+    assert prefix_connector.get_num_new_matched_tokens(first, 0) == (n - 1, n > 1)
+    first.spec_token_ids = [900, 901, 902]
+    first.append_output_token_ids(list(range(n, n + 8)))
+    repeated.append_output_token_ids(list(range(n, n + 8)))
+    assert first.block_hashes == repeated.block_hashes
+    shared = (n - 1) // 4
+    assert first.block_hashes[:shared] == longer.block_hashes[:shared]
+    assert all(a != b for a, b in zip(first.block_hashes[shared:], longer.block_hashes[shared:]))
+    assert local.cache_decode_start == 0
+    if shared:
+        assert local.block_hashes[0] != first.block_hashes[0]
+    config.get_from_extra_config.return_value = False
+    assert request(n).cache_decode_start is None
+
+
+@pytest.mark.parametrize(
+    ("dense", "common", "expect_local", "expect_remote"),
+    [(0, 0, 0, 1792), (896, 0, 896, 896), (1792, 896, 896, 896), (1792, 1792, 1792, 0)],
+)
+def test_mixed_weight_hybrid_pull_uses_final_hit_before_ack(dense, common, expect_local, expect_remote):
+    mooncake = make_pull_scheduler()
+    mooncake.need_truncate = True
+    mooncake._recving_thread = MagicMock()
+    req = make_request(
+        prompt_token_ids=list(range(1793)),
+        cache_decode_start=1792,
+        kv_transfer_params={
+            "do_remote_prefill": True,
+            "remote_num_prompt_tokens": 1792,
+            "remote_block_ids": ([20, 21],),
+            "remote_engine_id": "p",
+            "remote_request_id": "r",
+            "remote_host": "localhost",
+            "remote_port": 1,
+        },
+    )
+    manager = MagicMock()
+    manager.get_computed_blocks_for_connector.return_value = (None, dense, 0, dense != common)
+    manager.get_computed_blocks.return_value = (None, common, 0)
+    scheduler = SimpleNamespace(
+        connector=SimpleNamespace(supports_divergent_local_hybrid_hits=True), kv_cache_manager=manager
+    )
+    _, local, _, _ = AsyncRecomputeScheduler._get_local_prefix_cache_hit(scheduler, req)
+    external, load = mooncake.get_num_new_matched_tokens(req, local)
+    assert (local, external, load) == (expect_local, expect_remote, bool(expect_remote))
+    mooncake._logged_mamba_allocation = True
+    mooncake.update_state_after_alloc(req, MagicMock(), external)
+    assert (req.request_id in mooncake._reqs_need_recv) == load
+    assert mooncake._recving_thread.add_request.called != load
+
+
+def test_mixed_weights_reject_mismatched_handoff_before_cache_lookup(prefix_connector):
+    prefix_connector.kv_transfer_config = MagicMock(is_kv_consumer=True)
+    prefix_connector.kv_transfer_config.get_from_extra_config.return_value = True
+    params = {"do_remote_prefill": True, "remote_num_prompt_tokens": 10}
+    wire = SimpleNamespace(
+        prompt_token_ids=list(range(12)),
+        sampling_params=SamplingParams(max_tokens=8, extra_args={"kv_transfer_params": params}),
+    )
+    with pytest.raises(ValueError, match="committed prompt length"):
+        prefix_connector.get_cache_decode_start(wire)
+    params["remote_num_prompt_tokens"] = 11
+    with pytest.raises(ValueError, match="producer metadata"):
+        prefix_connector.get_cache_decode_start(wire)

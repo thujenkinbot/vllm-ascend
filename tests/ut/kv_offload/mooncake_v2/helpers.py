@@ -212,6 +212,7 @@ def make_request(**overrides: Any) -> SimpleNamespace:
         "output_token_ids": [100],
         "_all_token_ids": list(range(32)),
         "max_tokens": 16,
+        "cache_decode_start": None,
         "block_hashes": [],
     }
     values.update(overrides)

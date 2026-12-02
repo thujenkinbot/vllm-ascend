@@ -587,7 +587,9 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
 
         if params is not None and params.get("do_remote_prefill"):
             token_ids = request.prompt_token_ids or []
-            actual = self._state_prefill_token_count(len(token_ids))
+            actual = getattr(request, "cache_decode_start", None)
+            if actual is None:
+                actual = self._state_prefill_token_count(len(token_ids))
             params["num_computed_tokens"] = num_computed_tokens
             count = max(actual - num_computed_tokens, 0)
             if count > 0:

@@ -62,3 +62,49 @@ Affinity does not move a conversation away from a busy prefill endpoint, so it
 can trade load balance for cache reuse. It does not reserve cache space or
 guarantee hits after eviction, service restart or prompt-prefix changes. Decode
 requests still use the existing KV-transfer flow and load-based scheduler.
+
+## Qwen3.8-Flash-Next on 910B Prefill and 950DT Decode
+
+Run the patched vLLM 0.32.0 and vLLM-Ascend 0.32.0rc1 on both hosts, in the
+matching A2 and A5 environments. The launcher serves one fixed weight pair as
+`qwen38-flash-next-pd`. Prefill uses eight 910Bs (TP4, PP2, DP1, INT W4A8).
+Decode uses four 950DTs (TP2, PP1, DP2, MXFP W4A8). Both enable prefix caching,
+three-token MTP, asynchronous scheduling, expert parallelism and Engram CPU
+offload. Decode uses graph replay and the recompute scheduler. The shared
+141312-token context limit lets a preempted decode request fit back on Prefill.
+
+From this directory, run one command on each corresponding host, substituting
+the local model snapshots, service interfaces and reachable IPs. Use the same
+tokenizer snapshot, chat template and processor configuration on both hosts.
+The 950DT Host RoCE example expects one `ub_endpoint_npu_<physical ID>.json`
+file per device in the specified directory. On a fabric configured without
+endpoint files, omit `--endpoint-dir`. Use `--devices` to select different
+physical NPU IDs.
+
+```bash
+# 910B host
+python qwen38_heterogeneous_pd.py prefill --prefill-host "$P_IP" --decode-host "$D_IP" \
+    --interface "$P_IFACE" --model /models/qwen38-int-w4a8 --tokenizer /models/qwen38-tokenizer
+
+# 950DT host (both Decode replicas share the same host IPC namespace)
+python qwen38_heterogeneous_pd.py decode --prefill-host "$P_IP" --decode-host "$D_IP" \
+    --interface "$D_IFACE" --model /models/qwen38-mxfp-w4a8 --tokenizer /models/qwen38-tokenizer \
+    --endpoint-dir /etc/mooncake/950dt
+
+# Proxy host, after both model APIs are ready
+python qwen38_heterogeneous_pd.py proxy --prefill-host "$P_IP" --decode-host "$D_IP"
+```
+
+The API ports are 25568 (P), 8092 (D) and 8087 (proxy). Allow rank-specific
+Mooncake handshake ports starting at 32600 (P) and 30100 (D), the scheduler
+ports, and the Transfer Engine RPC endpoints published by the hosts.
+Use `VLLM_LOGGING_LEVEL=DEBUG` to inspect the `Mooncake cache owner` records
+for the target and MTP layers, group IDs, actual tensor views and page strides.
+
+The launcher sets `kv_connector_extra_config.heterogeneous_weights=true`.
+Each D cache belongs to one fixed pair of weight revisions. Start fresh D
+instances when either revision changes. For a prompt of N tokens, D reuses
+compatible producer history through N−1 and evaluates the last token locally.
+For N=1, D starts from an empty cache and acknowledges P. On preemption the
+example proxy resumes a single completion or chat generation using the
+committed token IDs and remaining budget carried by the patched servers.

@@ -58,6 +58,7 @@ if TYPE_CHECKING:
     from vllm.forward_context import ForwardContext
     from vllm.v1.attention.backend import AttentionMetadata
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.engine import EngineCoreRequest
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
 
@@ -253,6 +254,33 @@ class MooncakePullConnector(MooncakeBaseConnector):
             self.connector_worker = MooncakePullConnectorWorker(vllm_config, str(self.engine_id), kv_cache_config)
         else:
             raise ValueError(f"Unsupported KVConnectorRole: {role}")
+
+    def get_cache_decode_start(self, request: "EngineCoreRequest") -> int | None:
+        if not self.kv_transfer_config.is_kv_consumer or not self.kv_transfer_config.get_from_extra_config(
+            "heterogeneous_weights", False
+        ):
+            return None
+        extra = request.sampling_params.extra_args if request.sampling_params else None
+        params = (extra or {}).get("kv_transfer_params") or {}
+        if not params.get("do_remote_prefill"):
+            return 0  # A local D request has no producer history.
+        assert self.connector_scheduler is not None
+        num_tokens = len(request.prompt_token_ids or [])
+        published = params.get("remote_num_prompt_tokens")
+        if (
+            not num_tokens
+            or type(published) is not int
+            or published != self.connector_scheduler._state_prefill_token_count(num_tokens)
+        ):
+            raise ValueError("Mooncake producer and consumer disagree on the committed prompt length")
+        if not params.get("remote_block_ids") or not all(
+            params.get(key) is not None
+            for key in ("remote_engine_id", "remote_request_id", "remote_host", "remote_port")
+        ):
+            raise ValueError("Missing Mooncake producer metadata for a heterogeneous prefill")
+        # P cannot truncate a one-token input. D evaluates it from an empty
+        # state and immediately acknowledges the producer's allocation.
+        return min(published, num_tokens - 1)
 
 
 class MooncakePushConnector(MooncakeBaseConnector):

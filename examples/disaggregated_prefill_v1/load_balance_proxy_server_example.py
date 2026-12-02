@@ -135,7 +135,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import httpx
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 logger = logging.getLogger(__name__)
@@ -712,6 +712,9 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Route conversations to stable prefill endpoints to reuse prefix cache; decode remains load balanced.",
     )
+    parser.add_argument(
+        "--require-remote-prefill", action="store_true", help="Require P to publish a handoff before dispatching to D"
+    )
     parser.add_argument("--max-retries", type=int, default=3, help="Maximum number of retries for HTTP requests")
     parser.add_argument(
         "--retry-delay", type=float, default=0.001, help="Base delay (seconds) for exponential backoff retries"
@@ -862,6 +865,8 @@ def build_prefill_request(req_data: dict) -> dict:
         "remote_host": None,
         "remote_port": None,
     }
+    if "recompute_token_ids" in (resume := req_data.get("kv_transfer_params") or {}):
+        payload["kv_transfer_params"]["recompute_token_ids"] = resume["recompute_token_ids"]
     payload["stream"] = False
     payload["max_tokens"] = 1
     payload["min_tokens"] = 1
@@ -922,9 +927,15 @@ async def stream_service_response(
                     # streaming context exits, so read it before raising.
                     await response.aread()
                     response.raise_for_status()
-                async for chunk in response.aiter_bytes():
-                    first_chunk_sent = True
-                    yield chunk
+                if response.headers.get("content-type", "").startswith("text/event-stream"):
+                    # A TCP read can split a UTF-8 code point or coalesce several
+                    # vLLM SSE records, including the preemption marker.
+                    async for line in response.aiter_lines():
+                        if line:
+                            first_chunk_sent = True
+                            yield line.encode() + b"\n\n"
+                else:
+                    yield await response.aread()
                 return
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code == 400 or attempt == max_attempts:
@@ -1007,15 +1018,19 @@ async def assign_instances(
             max_retries=args.max_retries,
             base_delay=args.retry_delay,
         )
+        response_json = response.json()
+        kv_transfer_params = response_json.get("kv_transfer_params", {})
+        if args.require_remote_prefill and not (kv_transfer_params and kv_transfer_params.get("do_remote_prefill")):
+            raise HTTPException(status_code=502, detail="Prefill did not publish a Mooncake handoff")
+        if kv_transfer_params:
+            resume = req_data.get("kv_transfer_params") or {}
+            req_data["kv_transfer_params"] = kv_transfer_params
+            if "recompute_token_ids" in resume:
+                kv_transfer_params["recompute_token_ids"] = resume["recompute_token_ids"]
+        prefiller_cached_tokens = extract_cached_tokens(response_json)
     except (Exception, asyncio.CancelledError):
         await _abort_prefill_selection(runtime, prefiller_key, prefiller_score, is_initial_request=is_initial_request)
         raise
-
-    response_json = response.json()
-    kv_transfer_params = response_json.get("kv_transfer_params", {})
-    if kv_transfer_params:
-        req_data["kv_transfer_params"] = kv_transfer_params
-    prefiller_cached_tokens = extract_cached_tokens(response_json)
 
     decoder_key = None
     try:
@@ -1065,10 +1080,13 @@ async def _replay_first_chunk(first_chunk: bytes, gen: Any):
     returned with the real HTTP status; this replays that chunk so the client
     still receives the full stream.
     """
-    if first_chunk:
-        yield first_chunk
-    async for chunk in gen:
-        yield chunk
+    try:
+        if first_chunk:
+            yield first_chunk
+        async for chunk in gen:
+            yield chunk
+    finally:
+        await gen.aclose()
 
 
 async def handle_completions_impl(api: str, request: Request):
@@ -1087,14 +1105,9 @@ async def handle_completions_impl(api: str, request: Request):
         stream_flag = bool(req_data.get("stream", False))
         chat_flag = "messages" in req_data
 
-        if "prompt" in req_data:
-            origin_prompt = req_data["prompt"]
-        elif chat_flag:
-            messages = req_data["messages"]
-            origin_prompt = messages[0].get("content", "")
-        else:
-            origin_prompt = ""
-        origin_max_tokens = req_data.get("max_tokens", 16)
+        original_min_tokens = req_data.get("min_tokens") or 0
+        stops = req_data.get("stop") or []
+        user_recomputed_stop = stops == "recomputed" if isinstance(stops, str) else "recomputed" in stops
 
         # Pre-open the decode response BEFORE committing the ASGI 200 head so an
         # initial decode 4xx/5xx/connection failure can be returned with the real
@@ -1143,11 +1156,14 @@ async def handle_completions_impl(api: str, request: Request):
             nonlocal instance_info
             nonlocal request_released
             nonlocal preopened_gen, preopened_first
-            generated_token = ""
+            committed: list[int] = []
+            previous_text = ""
+            previous_reasoning = ""
+            first_response_id = None
+            empty_retries = 0
             released_kv = False
             retry_count = 0
             retry = True
-            completion_tokens = 0
             reported_prefiller_cached_tokens = instance_info.prefiller_cached_tokens
 
             async def release_prefill_kv_once() -> None:
@@ -1197,39 +1213,61 @@ async def handle_completions_impl(api: str, request: Request):
                             yield chunk
                             continue
                         choices = chunk_json.get("choices", [])
-                        if not choices or not stream_flag:
-                            if update_cached_tokens_in_chunk(chunk_json, reported_prefiller_cached_tokens):
-                                chunk = encode_response_chunk(chunk_json, is_sse)
-                                if not choices:
-                                    yield chunk
-                                    continue
+                        changed = update_cached_tokens_in_chunk(chunk_json, reported_prefiller_cached_tokens)
+                        if first_response_id is None:
+                            first_response_id = chunk_json.get("id")
+                        elif retry_count and "id" in chunk_json:
+                            chunk_json["id"] = first_response_id
+                            changed = True
+                        usage = chunk_json.get("usage")
+                        if committed and usage:
+                            usage["prompt_tokens"] -= len(committed)
+                            usage["completion_tokens"] += len(committed)
+                            changed = True
+                        if not choices:
+                            yield encode_response_chunk(chunk_json, is_sse) if changed else chunk
+                            continue
 
                         choice = choices[0]
-                        delta = choice.get("delta") or {}
                         message = choice.get("message") or {}
-                        content = delta.get("content") or message.get("content") or choice.get("text") or ""
-                        generated_token += content
+                        # "recomputed" can also be an ordinary user stop string.
+                        if choice.get("stop_reason") == "recomputed" and (
+                            "recompute_token_ids" in (chunk_json.get("kv_transfer_params") or {})
+                            or not user_recomputed_stop
+                        ):
+                            if len(choices) != 1 or req_data.get("n", 1) != 1:
+                                raise ValueError("PD recomputation requires one generation per request")
+                            state = chunk_json.pop("kv_transfer_params", None) or {}
+                            token_ids = state.get("recompute_token_ids")
+                            remaining = state.get("remaining_tokens")
+                            if not isinstance(token_ids, list) or type(remaining) is not int or remaining < 1:
+                                raise ValueError("Decode did not return a valid recomputation checkpoint")
+                            empty_retries = 0 if token_ids else empty_retries + 1
+                            if empty_retries > args.max_retries:
+                                raise RuntimeError("Repeated preemptions without a committed token")
 
-                        stop_reason = choice.get("stop_reason")
-                        usage = chunk_json.get("usage", {})
-                        completion_tokens = (
-                            (completion_tokens + 1)
-                            if stream_flag
-                            else (completion_tokens + usage.get("completion_tokens", 0))
-                        )
-                        if stop_reason == "recomputed":
+                            if stream_flag:
+                                # Flush any buffered text/IDs delivered with the
+                                # marker. Hide its terminal reason and usage.
+                                choice["stop_reason"] = choice["finish_reason"] = None
+                                chunk_json.pop("usage", None)
+                                if choice.get("delta") or choice.get("text") or choice.get("token_ids"):
+                                    yield encode_response_chunk(chunk_json, True)
+                            else:
+                                previous_text += message.get("content") or choice.get("text") or ""
+                                previous_reasoning += message.get("reasoning") or ""
+                            committed.extend(token_ids)
+                            req_data["kv_transfer_params"] = {"recompute_token_ids": list(committed)}
+                            req_data["max_tokens"] = remaining
+                            if "max_completion_tokens" in req_data:
+                                req_data["max_completion_tokens"] = remaining
+                            if "min_tokens" in req_data:
+                                req_data["min_tokens"] = max(0, original_min_tokens - len(committed))
+                            if req_data.get("echo"):
+                                req_data["echo"] = False
                             retry = True
                             retry_count += 1
-                            if chat_flag:
-                                messages[0]["content"] = (
-                                    origin_prompt
-                                    + ([{"type": "text", "text": generated_token}] if generated_token else [])
-                                    if isinstance(origin_prompt, list)
-                                    else (origin_prompt or "") + generated_token
-                                )
-                            else:
-                                req_data["prompt"] = origin_prompt + generated_token
-                            req_data["max_tokens"] = origin_max_tokens - completion_tokens + retry_count
+                            await gen.aclose()
                             tmp_request_length = len(json.dumps(req_data).encode("utf-8"))
                             instance_info = await reassign_instances(
                                 api,
@@ -1240,11 +1278,26 @@ async def handle_completions_impl(api: str, request: Request):
                             )
                             released_kv = False
                             break
-                        if retry_count > 0 and not stream_flag:
-                            if chat_flag:
-                                choice["message"]["content"] = generated_token
+                        if retry_count:
+                            changed = True
+                            for obj in (chunk_json, choice):
+                                if obj.get("prompt_token_ids") and committed:
+                                    obj["prompt_token_ids"] = obj["prompt_token_ids"][: -len(committed)]
+                            if stream_flag:
+                                # vLLM emits the assistant role on each new stream.
+                                delta = choice.get("delta", {})
+                                if delta.pop("role", None) and not any(delta.values()) and not choice.get("token_ids"):
+                                    continue
                             else:
-                                choice["text"] = generated_token
+                                if chat_flag:
+                                    message["content"] = previous_text + (message.get("content") or "")
+                                    if previous_reasoning:
+                                        message["reasoning"] = previous_reasoning + (message.get("reasoning") or "")
+                                else:
+                                    choice["text"] = previous_text + (choice.get("text") or "")
+                                if choice.get("token_ids") is not None:
+                                    choice["token_ids"] = committed + choice["token_ids"]
+                        if changed:
                             chunk = encode_response_chunk(chunk_json, is_sse)
                         yield chunk
             except asyncio.CancelledError:
@@ -1263,6 +1316,10 @@ async def handle_completions_impl(api: str, request: Request):
                     exc,
                     instance_info.request_id,
                 )
+                error = {"error": {"message": str(exc), "type": "upstream_error"}}
+                yield encode_response_chunk(error, stream_flag)
+                if stream_flag:
+                    yield b"data: [DONE]\n\n"
             finally:
                 await _finish_instance(runtime, instance_info, release_prefill_kv=not released_kv)
                 released_kv = True

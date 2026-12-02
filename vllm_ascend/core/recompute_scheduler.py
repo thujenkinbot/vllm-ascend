@@ -84,6 +84,8 @@ class RecomputeSchedulerConfig(SchedulerConfig):
 class RecomputeReqInfo:
     request_id: str
     client_index: int
+    output_token_ids: list[int]
+    remaining_tokens: int
 
 
 @dataclass
@@ -187,6 +189,8 @@ class RecomputeScheduler(Scheduler):
             RecomputeReqInfo(
                 request_id=request.request_id,
                 client_index=request.client_index,
+                output_token_ids=list(request.output_token_ids),
+                remaining_tokens=request.max_tokens - request.num_output_tokens,
             )
         )
         finished_reqs = self.finish_requests(
@@ -1048,6 +1052,10 @@ class RecomputeScheduler(Scheduler):
                     new_token_ids=[],
                     finish_reason=FinishReason.STOP,
                     stop_reason="recomputed",
+                    kv_transfer_params={
+                        "recompute_token_ids": req_info.output_token_ids,
+                        "remaining_tokens": req_info.remaining_tokens,
+                    },
                 )
             )
         for client_index, recomputed_outputs in recomputed_by_client.items():

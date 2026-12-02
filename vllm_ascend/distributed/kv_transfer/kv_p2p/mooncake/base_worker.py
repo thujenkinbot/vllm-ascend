@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """Common worker-side logic for Mooncake KV transfer connectors."""
 
+import logging
 import math
 import os
 from typing import TYPE_CHECKING
@@ -382,6 +383,20 @@ class MooncakeBaseConnectorWorker:
                     layer_block_size *= spec.sfa_dcp_replicated_indexer_size
                 layer_block_sizes.append(layer_block_size)
                 group_indices.append(self.layer_name_to_group_index[layer_name])
+                if logger.isEnabledFor(logging.DEBUG):
+                    logger.debug(
+                        "Mooncake cache owner engine=%s layer=%s group=%d spec=%r "
+                        "views(dtype,shape,stride)=%s logical_tokens=%d scales=%s strides_bytes=%s lengths_bytes=%s",
+                        self.engine_id,
+                        layer_name,
+                        group_indices[-1],
+                        spec,
+                        [(str(cache.dtype), tuple(cache.shape), cache.stride()) for cache in caches],
+                        layer_block_size,
+                        block_size_scales,
+                        block_strides,
+                        block_lens,
+                    )
                 kv_caches_base_addr.append(base_addrs)
                 block_strides_per_layer.append(block_strides)
                 block_lens_per_layer.append(block_lens)

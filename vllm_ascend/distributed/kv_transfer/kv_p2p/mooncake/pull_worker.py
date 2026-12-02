@@ -48,6 +48,9 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     zmq_ctx,
 )
 
+# Each endpoint contributes (group, logical block size, kernel pages per block, DCP size).
+BlockMappingKey = tuple[int, tuple[int, int, int, int], tuple[int, int, int, int], tuple[tuple[int, ...], ...]]
+
 
 class MooncakePullRecvingThread(threading.Thread):
     """D-side execution thread for Mooncake pull requests.
@@ -540,7 +543,7 @@ class MooncakePullRecvingThread(threading.Thread):
         tp_rank_groups_by_pp_rank = self.remote_tp_rank_groups[remote_engine_id]
         layer_pairs_by_pp_rank = self.remote_layer_index_pairs[remote_engine_id]
         # Cache block mappings for this producer-engine batch:
-        # request_id -> (local_spec_index, normalized_remote_tp_rank_groups) ->
+        # request_id -> layer block-table mapping key ->
         # [(selected_remote_tp_rank, local_kernel_block_ids,
         #   remote_kernel_block_ids), ...].
         # Layers with the same spec and candidate topology share their block
@@ -549,7 +552,7 @@ class MooncakePullRecvingThread(threading.Thread):
         transfer_block_ids_by_spec: dict[
             str,
             dict[
-                tuple[int, tuple[tuple[int, ...], ...]],
+                BlockMappingKey,
                 list[tuple[int, list[int], list[int]]],
             ],
         ] = {}
@@ -621,7 +624,7 @@ class MooncakePullRecvingThread(threading.Thread):
         transfer_block_ids_by_spec: dict[
             str,
             dict[
-                tuple[int, tuple[tuple[int, ...], ...]],
+                BlockMappingKey,
                 list[tuple[int, list[int], list[int]]],
             ],
         ],
@@ -656,21 +659,23 @@ class MooncakePullRecvingThread(threading.Thread):
                     )
                 else:
                     local_dcp_size, layer_remote_dcp_size = self.dcp_size, remote_dcp_size
+                local_group = self.group_indices[local_layer_index]
+                remote_group = remote_metadata.group_indices[remote_layer_index]
+                local_size = self.layer_block_sizes[local_layer_index]
+                remote_size = remote_metadata.layer_block_sizes[remote_layer_index]
+                local_scale = self.block_size_scales[local_layer_index][0]
+                remote_scale = remote_metadata.block_size_scales[remote_layer_index][0]
                 cache_key = (
                     spec_index,
+                    (local_group, local_size, local_scale, local_dcp_size),
+                    (remote_group, remote_size, remote_scale, layer_remote_dcp_size),
                     tuple(tuple(group) for group in remote_tp_rank_groups),
                 )
                 transfer_block_ids = request_block_ids_by_spec.get(cache_key)
                 if transfer_block_ids is None:
-                    group_index = self.group_indices[local_layer_index]
                     if not isinstance(spec, MambaSpec):
-                        local_kernel_block_size = (
-                            self.layer_block_sizes[local_layer_index] // self.block_size_scales[local_layer_index][0]
-                        )
-                        remote_kernel_block_size = (
-                            remote_metadata.layer_block_sizes[remote_layer_index]
-                            // remote_metadata.block_size_scales[remote_layer_index][0]
-                        )
+                        local_kernel_block_size = local_size // local_scale
+                        remote_kernel_block_size = remote_size // remote_scale
                         assert local_kernel_block_size == remote_kernel_block_size, (
                             "MooncakeConnector does not support different local and remote kernel block size %s | %s.",
                             local_kernel_block_size,
@@ -681,16 +686,16 @@ class MooncakePullRecvingThread(threading.Thread):
                         remote_tp_rank_groups,
                         layer_remote_dcp_size,
                         spec_index,
-                        self.layer_block_sizes[local_layer_index],
-                        remote_metadata.layer_block_sizes[remote_layer_index],
-                        request_metadata.local_block_ids[group_index],
-                        request_metadata.local_full_block_ids[group_index],
-                        request_metadata.remote_block_ids[group_index],
+                        local_size,
+                        remote_size,
+                        request_metadata.local_block_ids[local_group],
+                        request_metadata.local_full_block_ids[local_group],
+                        request_metadata.remote_block_ids[remote_group],
                         request_metadata.local_num_prompt_tokens,
                         request_metadata.remote_num_prompt_tokens,
                         request_metadata.num_computed_tokens,
-                        self.block_size_scales[local_layer_index][0],
-                        remote_metadata.block_size_scales[remote_layer_index][0],
+                        local_scale,
+                        remote_scale,
                         spec,
                         selection_index,
                         local_dcp_size,
@@ -895,11 +900,30 @@ class MooncakePullRecvingThread(threading.Thread):
                         ) in block_ids_by_remote_tp_rank.items()
                     )
                 return transfer_block_ids
-            local_kernel_block_ids = self._expand_block_ids(local_group_block_ids, local_block_size_scale)
-            remote_kernel_block_ids = self._expand_block_ids(remote_group_block_ids, remote_block_size_scale)
-            kernel_block_size = local_block_size // local_block_size_scale
-            remote_start_block_idx = num_computed_tokens // kernel_block_size
-            remote_kernel_block_ids = remote_kernel_block_ids[remote_start_block_idx:]
+            if is_replicated_sfa_indexer:
+                # DCP replicates the indexer independently of dense attention.
+                local_kernel_block_ids = self._expand_block_ids(local_group_block_ids, local_block_size_scale)
+                remote_kernel_block_ids = self._expand_block_ids(remote_group_block_ids, remote_block_size_scale)
+                kernel_block_size = local_block_size // local_block_size_scale
+                remote_kernel_block_ids = remote_kernel_block_ids[num_computed_tokens // kernel_block_size :]
+            else:
+                # Target, compressed and draft groups may hit at different depths.
+                # Locate each writable page in its own logical block table.
+                kernel_size = local_block_size // local_block_size_scale
+                needed_pages = (remote_num_prompt_tokens + kernel_size - 1) // kernel_size
+                writable = set(local_group_block_ids)
+                local_kernel_block_ids = []
+                remote_kernel_block_ids = []
+                for block_index, block_id in enumerate(local_full_group_block_ids):
+                    if block_id not in writable:
+                        continue
+                    first_page = block_index * local_block_size_scale
+                    for page in range(first_page, min(first_page + local_block_size_scale, needed_pages)):
+                        src_block, offset = divmod(page, remote_block_size_scale)
+                        local_kernel_block_ids.append(block_id * local_block_size_scale + page - first_page)
+                        remote_kernel_block_ids.append(
+                            remote_group_block_ids[src_block] * remote_block_size_scale + offset
+                        )
         elif isinstance(spec, MambaSpec):
             local_kernel_block_ids = [local_group_block_ids[-spec.num_speculative_blocks - 1]]
             remote_kernel_block_ids = [remote_group_block_ids[-1]]

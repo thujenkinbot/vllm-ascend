@@ -1,10 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import os
+import runpy
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole, KVConnectorTransferResults
+from vllm.entrypoints.launchers.cli_args import make_arg_parser
+from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import connector as connector_module
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import (
@@ -14,6 +20,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import (
     MooncakePushConnector,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import MooncakeConnectorMetadata
+from vllm_ascend.platform import NPUPlatform
 
 
 def make_facade() -> MooncakeBaseConnector:
@@ -125,3 +132,61 @@ def test_pull_connector_selects_implementation_by_role() -> None:
 def test_push_connector_is_explicitly_unimplemented() -> None:
     with pytest.raises(NotImplementedError, match="not implemented"):
         MooncakePushConnector(MagicMock(), KVConnectorRole.SCHEDULER, MagicMock())
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_qwen38_heterogeneous_launcher_uses_complete_recipe(monkeypatch, role):
+    script = Path(__file__).resolve().parents[4] / "examples/disaggregated_prefill_v1/qwen38_heterogeneous_pd.py"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            str(script),
+            role,
+            "--prefill-host",
+            "p",
+            "--decode-host",
+            "d",
+            "--interface",
+            "eth0",
+            "--endpoint-dir",
+            "/endpoints",
+            "--tokenizer",
+            "/shared",
+        ],
+    )
+    monkeypatch.setitem(sys.modules, "mooncake", SimpleNamespace(__path__=["/mooncake"]))
+    execute = MagicMock()
+    monkeypatch.setattr(os, "execvpe", execute)
+    runpy.run_path(str(script), run_name="__main__")
+    _, argv, env = execute.call_args.args
+    parser = make_arg_parser(FlexibleArgumentParser())
+    NPUPlatform.pre_register_and_update(parser)
+    args = parser.parse_args(argv[2:])
+    prefill = role == "prefill"
+    assert args.model_tag.endswith("w4a8" if prefill else "w4a8-mxfp")
+    assert args.tokenizer == "/shared" and args.served_model_name == ["qwen38-flash-next-pd"]
+    assert (args.tensor_parallel_size, args.pipeline_parallel_size, args.data_parallel_size) == (
+        (4, 2, 1) if prefill else (2, 1, 2)
+    )
+    assert args.async_scheduling and args.enable_prefix_caching and args.enable_expert_parallel
+    assert args.mamba_cache_mode == "align" and args.mamba_ssm_cache_dtype == args.kv_cache_dtype == "bfloat16"
+    assert args.speculative_config == {"method": "qwen3_5_mtp", "num_speculative_tokens": 3, "enforce_eager": prefill}
+    assert args.engram_config.cpu_offload and args.engram_config.dp_shared_memory == (not prefill)
+    transfer = args.kv_transfer_config
+    assert transfer.kv_connector == "MooncakeConnectorV2" and transfer.kv_role == (
+        "kv_producer" if prefill else "kv_consumer"
+    )
+    assert transfer.kv_connector_extra_config == {
+        "prefill": {"dp_size": 1, "tp_size": 4, "pp_size": 2},
+        "decode": {"dp_size": 2, "tp_size": 2},
+        "heterogeneous_weights": True,
+        "ascend_local_comm_res_path": "/endpoints",
+    }
+    assert env["VLLM_HOST_IP"] == ("p" if prefill else "d") and env["VLLM_USE_V2_MODEL_RUNNER"] == "1"
+    if prefill:
+        assert args.enforce_eager and args.additional_config["enable_prefill_mc2"]
+    else:
+        assert args.compilation_config.cudagraph_mode.name == "FULL_DECODE_ONLY"
+        assert args.additional_config["scheduler_config"]["recompute_scheduler_enable"]
+        assert args.additional_config["ascend_compilation_config"]["enable_static_kernel"]
